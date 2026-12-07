@@ -7,3 +7,4 @@ pacote-outra-maquina/
 instalador/plugins/
 data.json
 instalador/config.json
+test/flat.mjs

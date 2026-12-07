@@ -30,7 +30,10 @@ interface Settings {
 interface Data { version: number; settings: Settings; index: Index; iconPaths: string[]; appliedRoot: string; log?: string[] }
 
 const VERSION = 4;
-const STRUCTURE_TTL = 30 * 1000; // status criados, apagados, renomeados ou reordenados aparecem em até 30 s
+// status criados, apagados, renomeados ou reordenados aparecem em até 2 min (na hora, com "Sincronizar agora").
+// Reler a estrutura custa várias consultas por space; com vários spaces e três máquinas, 30 s gastava o limite.
+const STRUCTURE_TTL = 120 * 1000;
+const LOCK_MS = 90 * 1000; // sem sinal do outro computador por este tempo, o cofre é considerado livre
 const QUIET_MS = 2000;
 const CREATE_QUIET_MS = 5000;
 const EMPTY_GRACE_MS = 10 * 60 * 1000;
@@ -56,8 +59,23 @@ const VIEW = "clickup-espelho-copiar";
 // O ClickUp permite 100 requisições por minuto por token, somando todas as máquinas que usam o mesmo token.
 // A cada resposta ele informa quanto resta e quando a conta zera; guardamos isso para não estourar.
 const limit = { remaining: Infinity, resetAt: 0 };
-const LOW_BUDGET = 30; // abaixo disso, as rodadas automáticas esperam a conta zerar
+// Margem: parte do limite que as rodadas automáticas nunca gastam. Fica para os envios, para a sincronização
+// manual e para as outras máquinas. Abaixo dela, as rodadas automáticas esperam a conta zerar.
+const RESERVE = 40;
 const IDLE_MS = 30 * 1000; // Obsidian em segundo plano sincroniza só a cada 30 s
+let requests = 0; // consultas feitas ao ClickUp (para saber quanto custa cada rodada)
+/**
+ * Quanto esperar até a próxima rodada automática: distribui o que sobra do limite (fora a margem) pelo tempo
+ * que falta até a conta zerar. Como o contador do ClickUp é um só para todas as máquinas, quanto mais as
+ * outras consomem, mais esta espera — sem nunca gastar a margem.
+ */
+function pace(cost: number): { wait: number; full: boolean } {
+  const left = limit.resetAt - Date.now();
+  if (left <= 0 || !Number.isFinite(limit.remaining)) return { wait: 0, full: false };
+  const spare = limit.remaining - RESERVE;
+  if (spare < cost) return { wait: left + 500, full: true };
+  return { wait: Math.min(left, (cost / spare) * left), full: false };
+}
 function readLimit(headers: Record<string, string> | undefined) {
   const h: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers ?? {})) h[k.toLowerCase()] = String(v);
@@ -66,6 +84,7 @@ function readLimit(headers: Record<string, string> | undefined) {
   if (Number.isFinite(reset) && reset > 0) limit.resetAt = reset * 1000;
 }
 const http: Http = async (url, token, method = "GET", body) => {
+  requests++;
   const r = await requestUrl({
     url, method, throw: false,
     headers: { Authorization: token },
@@ -101,6 +120,12 @@ export default class ClickUpEspelho extends Plugin {
   private syncStarted = 0;
   private lastError = "";
   private lastSync = 0;
+  private notBefore = 0; // rodadas automáticas só depois deste instante (ritmo calculado pelo limite do ClickUp)
+  private limitFull = false;
+  private lockAt = 0;
+  private host = (() => {
+    try { return String((window as any).require("os").hostname()); } catch { return "aparelho-" + Math.random().toString(36).slice(2, 8); }
+  })();
   private timer: number | null = null;
   private statusEl!: HTMLElement;
 
@@ -176,7 +201,30 @@ export default class ClickUpEspelho extends Plugin {
     this.app.workspace.onLayoutReady(() => { this.sync(false); this.restartTimer(); });
   }
 
-  onunload() { if (this.timer !== null) window.clearInterval(this.timer); }
+  onunload() {
+    if (this.timer !== null) window.clearInterval(this.timer);
+    if (this.lockAt) this.app.vault.adapter.write(this.lockFile(), JSON.stringify({ host: this.host, at: 0 })).catch(() => {});
+  }
+
+  // ---- mesmo cofre aberto em dois computadores (pela rede) ----
+  private lockFile() { return normalizePath(`${this.manifest.dir}/em-uso.json`); }
+  /**
+   * Dois computadores sincronizando a mesma pasta ao mesmo tempo mexeriam nos mesmos arquivos e duplicariam envios.
+   * Quem abriu primeiro sincroniza; o outro só espera (as notas continuam abertas e editáveis nos dois).
+   * Devolve o nome de quem está com o cofre, ou null se é este computador.
+   */
+  private async holder(): Promise<string | null> {
+    if (Date.now() - this.lockAt < 20000) return null;
+    const a = this.app.vault.adapter;
+    try {
+      let cur: any = null;
+      try { cur = JSON.parse(await a.read(this.lockFile())); } catch { /* sem arquivo: cofre livre */ }
+      if (cur && cur.host && cur.host !== this.host && Date.now() - Number(cur.at) < LOCK_MS) { this.lockAt = 0; return String(cur.host); }
+      await a.write(this.lockFile(), JSON.stringify({ host: this.host, at: Date.now() }));
+      this.lockAt = Date.now();
+    } catch { /* sem a trava, segue como antes */ }
+    return null;
+  }
 
   restartTimer() {
     if (this.timer !== null) window.clearInterval(this.timer);
@@ -371,6 +419,7 @@ export default class ClickUpEspelho extends Plugin {
     if (plan && this.settings.statusTitles) {
       const q = (v: string) => v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
       for (const [dir, sd] of Object.entries(plan.statusDirs)) {
+        if (sd.flat) continue; // pastas simples mostram o nome real
         const sel = `.nav-folder-title[data-path="${q(dir)}"]:not(.is-being-renamed) .nav-folder-title-content`;
         css += `${sel}{font-size:0;}\n${sel}::before{content:"${q(sd.status.toUpperCase())}";font-size:var(--nav-item-size,var(--font-ui-small));}\n`;
       }
@@ -524,14 +573,21 @@ export default class ClickUpEspelho extends Plugin {
       if (manual) new Notice("ClickUp Espelho: informe o token e escolha os spaces nas configurações.");
       return;
     }
+    const other = await this.holder();
+    if (other) {
+      this.statusEl.setText(`ClickUp ⏸ cofre em uso em ${other}`);
+      if (manual) new Notice(`ClickUp Espelho: este cofre está aberto também em ${other}, que é quem sincroniza. Aqui a sincronização volta sozinha quando ele for fechado lá.`, 10000);
+      return;
+    }
     if (!manual) {
       // em segundo plano não há edição local: sincroniza mais devagar para sobrar limite para a máquina em uso
       if (!document.hasFocus() && Date.now() - this.lastSync < IDLE_MS) return;
-      if (limit.remaining < LOW_BUDGET && Date.now() < limit.resetAt) {
-        this.statusEl.setText("ClickUp ⏸ aguardando o limite do ClickUp");
+      if (Date.now() < this.notBefore || (limit.remaining < RESERVE && Date.now() < limit.resetAt)) {
+        if (this.limitFull || limit.remaining < RESERVE) this.statusEl.setText("ClickUp ⏸ aguardando o limite do ClickUp");
         return;
       }
     }
+    const spent = requests;
     this.syncing = true;
     this.syncStarted = this.lastSync = Date.now();
     this.statusEl.setText(this.statusEl.getText().replace(/^ClickUp …?$/, "ClickUp ↻"));
@@ -622,6 +678,9 @@ export default class ClickUpEspelho extends Plugin {
       this.lastError = msg;
     } finally {
       this.syncing = false;
+      const p = pace(Math.max(1, requests - spent));
+      this.notBefore = Date.now() + p.wait;
+      this.limitFull = p.full;
     }
   }
 
@@ -675,7 +734,7 @@ export default class ClickUpEspelho extends Plugin {
     }
   }
   private listDirs(plan: Plan): string[] {
-    return [...new Set(Object.keys(plan.statusDirs).map((d) => d.slice(0, d.lastIndexOf("/"))))];
+    return plan.listDirs;
   }
 
   private async applyIcons(plan: Plan, forceRefresh = false): Promise<boolean> {

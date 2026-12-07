@@ -17,7 +17,10 @@ export interface Plan {
   notes: PlanNote[];
   icons: Record<string, IconSpec>;
   cards: Card[];
-  statusDirs: Record<string, { listId: string; status: string }>;
+  /** flat = lista de "pastas simples": a pasta tem o nome do status, sem número (ver ROOT_STATUS). */
+  statusDirs: Record<string, { listId: string; status: string; flat?: boolean }>;
+  /** Pastas das listas (e a pasta de trabalho): só dentro delas o plugin cria cards e limpa pastas vazias. */
+  listDirs: string[];
   listStatuses: Record<string, string[]>;
   /** Posição de cada nota/pasta de card dentro da sua pasta, na ordem do ClickUp. */
   order: Record<string, number>;
@@ -81,6 +84,14 @@ export const CONFLICT_DIR = "_conflitos";
 export const ICON_TASK = "lucide-bookmark-check";
 export const ICON_TASK_FOLDER = "lucide-layout-list";
 export const ICON_STATUS = "lucide-folder";
+export const ICON_ROOT = "lucide-folder-open";
+/**
+ * Lista que tem um status com este nome usa "pastas simples": cada status é uma pasta com o próprio nome
+ * (Brainstorm, Consolidado…), e os cards deste status ficam soltos na pasta da lista.
+ * Serve para espelhar pastas que já existiam com estrutura própria.
+ */
+export const ROOT_STATUS = "root";
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const PRIORITIES = ["", "urgent", "high", "normal", "low"];
 
 export function sanitize(name: string): string {
@@ -228,7 +239,7 @@ function unique(used: Set<string>, base: string): string {
 export function buildPlan(root: string, spaces: SpaceData[], opts: PlanOptions = {}): Plan {
   const folders = new Set<string>();
   if (root) folders.add(root);
-  const plan: Plan = { folders: [], notes: [], icons: {}, cards: [], statusDirs: {}, listStatuses: {}, order: {} };
+  const plan: Plan = { folders: [], notes: [], icons: {}, cards: [], statusDirs: {}, listStatuses: {}, order: {}, listDirs: [] };
   const overrides: Record<string, string> = {};
   for (const [k, v] of Object.entries(opts.statusColors ?? {})) overrides[k.trim().toLowerCase()] = v;
   const usedByDir = new Map<string, Set<string>>();
@@ -245,6 +256,7 @@ export function buildPlan(root: string, spaces: SpaceData[], opts: PlanOptions =
   const byAge = (a: Task, b: Task) =>
     Number(a.date_created ?? 0) - Number(b.date_created ?? 0) || a.id.localeCompare(b.id);
 
+  const flatColor = new Map<string, string | null>();
   const wset = (opts.working?.statuses ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean);
   const wpos = (x: Status) => wset.indexOf(x.status.toLowerCase());
   for (const space of spaces) {
@@ -257,26 +269,37 @@ export function buildPlan(root: string, spaces: SpaceData[], opts: PlanOptions =
         if (!folderDirs.has(list.folderName)) folderDirs.set(list.folderName, addDir(spaceDir, list.folderName));
         parent = folderDirs.get(list.folderName)!;
       }
-      const listDir = addDir(parent, list.name);
-
       const statuses = [...list.statuses].sort((a, b) => a.orderindex - b.orderindex);
+      const flat = statuses.some((s) => s.status.toLowerCase() === ROOT_STATUS);
+      // lista única com o nome do space, em pastas simples: os status ficam direto na pasta do space
+      const merged = flat && !list.folderName && sanitize(list.name).toLowerCase() === sanitize(space.name).toLowerCase();
+      const listDir = merged ? spaceDir : addDir(parent, list.name);
+      plan.listDirs.push(listDir);
       plan.listStatuses[list.id] = statuses.map((s) => s.status);
       const statusDir = new Map<string, string>();
       const statusColor = new Map<string, string | null>();
       const addStatus = (parentDir: string) => (s: Status, i: number) => {
-        const dir = addDir(parentDir, `${i + 1} - ${s.status}`);
-        plan.order[dir] = i;
-        const color = overrides[s.status.toLowerCase()] ?? s.color ?? null;
+        const isRoot = flat && s.status.toLowerCase() === ROOT_STATUS;
+        const dir = isRoot ? listDir : addDir(parentDir, flat ? cap(s.status) : `${i + 1} - ${s.status}`);
+        if (!isRoot) plan.order[dir] = i;
+        let color = overrides[s.status.toLowerCase()] ?? s.color ?? null;
+        if (flat) {
+          // pastas simples com o mesmo nome têm a mesma cor em todos os spaces (vale a primeira encontrada)
+          const k = s.status.toLowerCase();
+          color = flatColor.get(k) ?? color;
+          flatColor.set(k, color);
+        }
         statusDir.set(s.status, dir);
         statusColor.set(s.status, color);
-        plan.statusDirs[dir] = { listId: list.id, status: s.status };
-        plan.icons[dir] = { icon: ICON_STATUS, color };
+        plan.statusDirs[dir] = flat ? { listId: list.id, status: s.status, flat: true } : { listId: list.id, status: s.status };
+        plan.icons[dir] = { icon: isRoot ? ICON_ROOT : ICON_STATUS, color };
       };
-      statuses.filter((x) => wpos(x) < 0).forEach(addStatus(listDir));
-      const work = statuses.filter((x) => wpos(x) >= 0).sort((a, b) => wpos(a) - wpos(b));
+      statuses.filter((x) => flat || wpos(x) < 0).forEach(addStatus(listDir));
+      const work = flat ? [] : statuses.filter((x) => wpos(x) >= 0).sort((a, b) => wpos(a) - wpos(b));
       if (work.length) {
         work.forEach(addStatus(workDir ??= addDir(spaceDir, opts.working!.name)));
         plan.order[workDir] = -1; // a pasta de trabalho aparece antes das listas
+        if (!plan.listDirs.includes(workDir)) plan.listDirs.push(workDir);
       }
 
       const ids = new Set(list.tasks.map((t) => t.id));
@@ -589,9 +612,8 @@ export async function syncCycle(
     for (const s of spaces) for (const l of s.lists) spaceOf.set(l.id, s.id);
     const depth = (p: string) => p.split("/").length;
     const own = (p: string) => basename(p).replace(/.md$/, "") === basename(dirname(p)); // nota com o nome da pasta
-    const listDirs = [...new Set(Object.keys(plan.statusDirs).map(dirname))];
     const files: string[] = [];
-    for (const d of listDirs) if (await port.exists(d)) files.push(...(await port.list(d)));
+    for (const d of plan.listDirs) if (await port.exists(d)) for (const f of await port.list(d)) if (!files.includes(f)) files.push(f);
     files.sort((a, b) => depth(a) - depth(b) || Number(own(b)) - Number(own(a)) || a.localeCompare(b));
     for (const f of files) {
       if (known.has(f)) continue;

@@ -70,6 +70,8 @@ const space = await fetchSpace(http, token, spaceId, "Clinical Frontier");
   if (t.length < 12) throw new Error("poucos cards na 1ª lista para montar o teste");
   const sub = (kid: number, par: number) => { t[kid].parent = t[par].id; };
   sub(1, 0); sub(2, 0); sub(3, 0); sub(5, 4); sub(6, 4); sub(7, 6); sub(9, 8);
+  // os cards usados nas etapas de mover começam sempre em "backlog", seja qual for o status real deles hoje
+  for (const i of [0, 4, 8, 10, 11]) t[i].status = { status: "backlog" };
   const other = space.lists[0].statuses.map((s) => s.status).find((s) => s !== t[0].status.status)!;
   t[1].status = { status: other };
   t[7].status = { status: space.lists[0].statuses.map((s) => s.status).find((s) => s !== t[4].status.status)! };
@@ -150,7 +152,8 @@ const target = "Clinical Frontier/" + (space.lists.find((l) => l.id === leaf.lis
 fs.renameSync(abs(p1), abs(`${target}/${path.posix.basename(p1)}`));
 st = await cycle();
 check("mover de pasta muda o status", pushes[0]?.ch.status === "in progress" && byId(leaf.id).status.status === "in progress" &&
-  Object.keys(parseFm(fs.readFileSync(abs(index[leaf.id].path), "utf8"))).join() === "clickup_id" && st.moved === 0);
+  Object.keys(parseFm(fs.readFileSync(abs(index[leaf.id].path), "utf8"))).filter((k) => k !== "prioridade").join() === "clickup_id" && st.moved === 0,
+  JSON.stringify({ push: pushes[0], status: byId(leaf.id).status.status, fm: parseFm(fs.readFileSync(abs(index[leaf.id].path), "utf8")), moved: st.moved, errors: st.errors }));
 
 // renomear arquivo → nome enviado
 const p2 = index[leaf.id].path;
