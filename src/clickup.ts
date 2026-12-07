@@ -2,12 +2,12 @@
 
 export type Http = (url: string, token: string, method?: string, body?: unknown) => Promise<{ status: number; json: any }>;
 
-export interface Status { status: string; color: string; orderindex: number }
+export interface Status { id?: string; status: string; color: string; orderindex: number }
 export interface Task {
   id: string;
   name: string;
   markdown_description?: string | null;
-  status: { status: string; color?: string };
+  status: { id?: string; status: string; color?: string };
   priority?: { priority: string } | null;
   parent: string | null;
   url: string;
@@ -100,9 +100,14 @@ export async function archiveTask(http: Http, token: string, id: string): Promis
   await call(http, token, `/task/${id}`, "PUT", { archived: true });
 }
 
-/** Move o card (e suas subtarefas) para outra lista. */
-export async function moveTask(http: Http, token: string, teamId: string, id: string, listId: string): Promise<void> {
-  await call(http, token, `https://api.clickup.com/api/v3/workspaces/${teamId}/tasks/${id}/home_list/${listId}`, "PUT", {});
+export interface StatusMapping { source_status: string; destination_status: string }
+/**
+ * Move o card (e suas subtarefas) para outra lista. Quando a lista de destino não tem o status atual do card,
+ * o ClickUp exige dizer em qual status ele entra (status_mappings, pelos nomes dos status); sem isso responde 400.
+ */
+export async function moveTask(http: Http, token: string, teamId: string, id: string, listId: string, mappings: StatusMapping[] = []): Promise<void> {
+  await call(http, token, `https://api.clickup.com/api/v3/workspaces/${teamId}/tasks/${id}/home_list/${listId}`, "PUT",
+    mappings.length ? { status_mappings: mappings } : {});
 }
 
 /** Envia alterações e devolve o card como ficou no ClickUp. */

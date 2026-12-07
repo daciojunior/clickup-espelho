@@ -629,11 +629,23 @@ export default class ClickUpEspelho extends Plugin {
           try { json = r.json; } catch { /* corpo não-JSON */ }
           return { status: r.status, json };
         }, token, id, fileName, data),
-        move: (id, listId) => {
+        move: (id, listId, status) => {
           const sp = spaces.find((s) => s.lists.some((l) => l.id === listId));
           const team = this.settings.spaces.find((s) => s.id === sp?.id)?.teamId;
           if (!team) throw new Error("workspace da lista de destino não encontrado");
-          return moveTask(http, token, team, id, listId);
+          // a lista de destino pode ter outros status: o card e as subtarefas entram na coluna onde foram soltos
+          const dest = sp?.lists.find((l) => l.id === listId);
+          const to = dest?.statuses.find((x) => x.status === status) ?? [...(dest?.statuses ?? [])].sort((a, b) => a.orderindex - b.orderindex)[0];
+          const tasks = spaces.flatMap((s) => s.lists.flatMap((l) => l.tasks));
+          const byId = new Map(tasks.map((t) => [t.id, t] as const));
+          const under = (t: (typeof tasks)[number]) => {
+            for (let x: typeof t | undefined = t, i = 0; x && i < 50; x = x.parent ? byId.get(x.parent) : undefined, i++) if (x.id === id) return true;
+            return false;
+          };
+          // (a documentação fala em IDs, mas a API só aceitou os nomes dos status)
+          const from = new Set(tasks.filter(under).map((t) => t.status.status));
+          const mappings = to ? [...from].filter((x) => x !== to.status).map((x) => ({ source_status: x, destination_status: to.status })) : [];
+          return moveTask(http, token, team, id, listId, mappings);
         },
       };
       const { plan, stats: st } = await syncCycle(this.port(), api, root, spaces, this.index, {

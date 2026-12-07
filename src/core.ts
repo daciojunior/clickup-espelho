@@ -72,8 +72,8 @@ export interface Api {
   update(id: string, changes: Changes): Promise<Task>;
   create(listId: string, task: NewTask): Promise<Task>;
   archive(id: string): Promise<void>;
-  /** Move o card (com as subtarefas) para outra lista. */
-  move(id: string, listId: string): Promise<void>;
+  /** Move o card (com as subtarefas) para outra lista; status = coluna de destino, quando conhecida. */
+  move(id: string, listId: string, status?: string): Promise<void>;
   /** Lê o card completo (com anexos). */
   get(id: string): Promise<Task>;
   /** Anexa uma imagem ao card e devolve o endereço dela. */
@@ -514,7 +514,7 @@ export async function syncCycle(
     }
     if (relist) {
       try {
-        await api.move(n.id, relist);
+        await api.move(n.id, relist, reparent ? reparent.task.status.status : locSd?.status);
         moveLists(n.id, relist);
         e.listId = relist;
         st.pushed++;
